@@ -1,0 +1,4 @@
+# 托盘工具：双击运行时不弹黑色控制台窗口。
+# 从终端启动时仍继承控制台，--selftest / --synctest 的 stdout 照常可见。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-args=/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup"]

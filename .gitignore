@@ -1,0 +1,14 @@
+# 构建产物
+/target
+
+# 调试与实验残留（不入库）
+*.pdb
+/probe-query.exe
+/probe-query.rs
+/reg-min*.exe
+/reg-min*.rs
+/_fetch_js.mjs
+/_probe_overseas.mjs
+/_selftest_now.json
+/task-probe.ps1
+/task-test.ps1

@@ -1,0 +1,18 @@
+[package]
+name = "net-tray"
+version = "0.1.0"
+edition = "2021"
+description = "托盘网络轮询检测工具（效仿 itdog.cn/localhost）"
+
+[dependencies]
+schannel = "0.1"
+
+[build-dependencies]
+winres = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
