@@ -38,6 +38,15 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// 毫秒→秒展示串：整秒不带小数点，非整秒保留一位小数（如 1500ms → "1.5"）
+fn fmt_secs(ms: u64) -> String {
+    if ms % 1000 == 0 {
+        format!("{}", ms / 1000)
+    } else {
+        format!("{:.1}", ms as f64 / 1000.0)
+    }
+}
+
 fn set_tip(nid: &mut NOTIFYICONDATAW, text: &str) {
     let w: Vec<u16> = text.encode_utf16().take(127).collect();
     nid.szTip = [0u16; 128];
@@ -105,9 +114,10 @@ fn compress_v6(ip: &str, stage: usize) -> String {
     )
 }
 
-/// 组装一个网络块（本地 / 海外）的显示行：标题 / 位置 / IPv4 / IPv6，每行一条、无说明文字。
+/// 组装一个网络块（本地 / 海外）的显示行：标题（带延迟）/ 位置 / IPv4 / IPv6，每行一条、无说明文字。
 /// 哪一族不通，该行就显「IPv4不通」「IPv6不通」（无记录显「无记录」）；
 /// 两族都不通时返回 None，由调用方改用单行「{name}网络不通」。
+/// ms 为最近一次探测的组延迟（毫秒），有值时标题行显「{name} {ms}ms」；None 不显延迟。
 /// v6_stage 为 IPv6 压缩档位（菜单用 0=完整）；max_seg 限制位置段数（tooltip 传 3，菜单传 usize::MAX 不裁）。
 fn block_lines(
     name: &str,
@@ -115,13 +125,17 @@ fn block_lines(
     b: Outcome,
     ea: &Option<Echo>,
     eb: &Option<Echo>,
+    ms: Option<u32>,
     v6_stage: usize,
     max_seg: usize,
 ) -> Option<Vec<String>> {
     if a != Outcome::Up && b != Outcome::Up {
         return None;
     }
-    let mut lines: Vec<String> = vec![name.to_string()];
+    let mut lines: Vec<String> = vec![match ms {
+        Some(m) => format!("{} {}ms", name, m),
+        None => name.to_string(),
+    }];
     // 位置优先取 IPv4 回显，其次 IPv6 回显；都没有就不占行。
     if let Some(loc) = echo_loc(ea).or_else(|| echo_loc(eb)) {
         lines.push(trim_loc(&loc, max_seg));
@@ -147,7 +161,7 @@ fn assemble(round: &Round, lv_stage: usize, ov_stage: usize, max_seg: usize) -> 
         ("本地", &round.local, lv_stage),
         ("海外", &round.google, ov_stage),
     ] {
-        match block_lines(name, g.v4, g.v6, &g.echo4, &g.echo6, stage, max_seg) {
+        match block_lines(name, g.v4, g.v6, &g.echo4, &g.echo6, g.ms, stage, max_seg) {
             Some(lines) => parts.push(lines.join("\n")),
             None => parts.push(format!("{}网络不通", name)),
         }
@@ -266,6 +280,25 @@ fn autostart_enabled() -> bool {
         );
         RegCloseKey(hkey);
         rc == 0
+    }
+}
+
+/// 权限受限探针：以写权限（KEY_SET_VALUE）打开 Run 键。
+/// 本机安全组件拦截未签名 exe 对 Run 键的操作（写打开 rc=5），且值级读取被
+/// 可见性过滤（值存在也返回 ERROR_FILE_NOT_FOUND），单看读侧无法区分「未设置」
+/// 与「读取被拒」；写打开被拒是同一受限环境的可靠信号。返回 true=受限。
+/// 不打日志：菜单每次右键都建，避免刷爆 diag。
+fn autostart_restricted() -> bool {
+    unsafe {
+        let mut hkey: isize = 0;
+        let sub = wide(RUN_KEY_PATH);
+        let rc = RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_SET_VALUE, &mut hkey);
+        if rc == 0 {
+            RegCloseKey(hkey);
+            false
+        } else {
+            true
+        }
     }
 }
 
@@ -429,7 +462,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
                     }
                     first = false;
-                    let lines = match block_lines(name, g.v4, g.v6, &g.echo4, &g.echo6, 0, usize::MAX) {
+                    let lines = match block_lines(name, g.v4, g.v6, &g.echo4, &g.echo6, g.ms, 0, usize::MAX) {
                         Some(lines) => lines,
                         None => vec![format!("{}网络不通", name)],
                     };
@@ -451,18 +484,33 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             AppendMenuW(menu, MF_STRING, 2, w.as_ptr());
             let w = wide("打开配置文件（配置文件修改后会自动生效）");
             AppendMenuW(menu, MF_STRING, 3, w.as_ptr());
+            // 仅显示信息行（正常文本、点击无动作）：建菜单时实时读配置；菜单每次右键
+            // 重建，配置文件里改了 interval/timeout 后再开菜单即显示新秒数。
+            let menu_cfg = config::load();
+            let info = format!(
+                "轮询探测间隔 {} 秒，探测超时 {} 秒",
+                menu_cfg.interval_secs,
+                fmt_secs(menu_cfg.timeout_ms)
+            );
+            let w = wide(&info);
+            AppendMenuW(menu, MF_STRING, 7, w.as_ptr());
             // 自动更新检测地址开关：建菜单时实时读配置显示当前状态，点击翻转
-            let hourly_on = config::load().auto_sync_hourly;
+            let hourly_on = menu_cfg.auto_sync_hourly;
             let w = wide(if hourly_on {
                 "自动更新检测地址：已开启（每小时更新）"
             } else {
                 "自动更新检测地址：未开启"
             });
             AppendMenuW(menu, MF_STRING, 6, w.as_ptr());
-            // 开机自启动开关：建菜单时实时查注册表，显示当前状态
+            // 开机自启动开关：建菜单时实时查注册表，显示当前状态。
+            // 权限受限（Run 键读取被可见性过滤+写入被拒）时无法可靠读出
+            // 已开启/未开启，整行改为显示权限受限，引导手动添加自启动。
             let auto_on = autostart_enabled();
+            let restricted = !auto_on && autostart_restricted();
             let w = wide(if auto_on {
                 "开机自启动：已开启"
+            } else if restricted {
+                "开机自启动：权限受限（请手动添加自启动）"
             } else {
                 "开机自启动：未开启"
             });
@@ -492,7 +540,15 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 }
             } else {
                 match cmd {
-                    1 => REFRESH.store(true, Ordering::Relaxed),
+                    1 => {
+                        // 「立即刷新」：探测进行中点击不予反应（不置标志），本轮照常
+                        // 跑完、之后按正常间隔走下一轮；仅在两轮间的休眠期点击才
+                        // 提前叫醒、立即开始下一轮。
+                        let probing = *G.get().unwrap().probing.lock().unwrap();
+                        if !probing {
+                            REFRESH.store(true, Ordering::Relaxed);
+                        }
+                    }
                     2 => {
                         std::thread::spawn(|| {
                             let mut cfg = config::load();
@@ -730,9 +786,9 @@ fn gui_main() -> i32 {
         G.set(Globals {
             hwnd,
             last: Mutex::new(Round {
-                local: GroupResult { v4: Outcome::NoFamily, v6: Outcome::NoFamily, echo4: None, echo6: None },
-                gangao: GroupResult { v4: Outcome::NoFamily, v6: Outcome::NoFamily, echo4: None, echo6: None },
-                google: GroupResult { v4: Outcome::NoFamily, v6: Outcome::NoFamily, echo4: None, echo6: None },
+                local: GroupResult { v4: Outcome::NoFamily, v6: Outcome::NoFamily, echo4: None, echo6: None, ms: None },
+                gangao: GroupResult { v4: Outcome::NoFamily, v6: Outcome::NoFamily, echo4: None, echo6: None, ms: None },
+                google: GroupResult { v4: Outcome::NoFamily, v6: Outcome::NoFamily, echo4: None, echo6: None, ms: None },
             }),
             probing: Mutex::new(true),
             ready: Mutex::new(false),
@@ -917,7 +973,7 @@ fn main() {
             ("Google等特殊网络", &round.google),
         ] {
             println!("---- {}", name);
-            let lines = match block_lines(name, g.v4, g.v6, &g.echo4, &g.echo6, 0, usize::MAX) {
+            let lines = match block_lines(name, g.v4, g.v6, &g.echo4, &g.echo6, g.ms, 0, usize::MAX) {
                 Some(lines) => lines,
                 None => vec![format!("{}网络不通", name)],
             };

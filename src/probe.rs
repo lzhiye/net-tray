@@ -78,7 +78,8 @@ pub enum ConnRes {
 
 /// 连接 url 的 host:port：系统解析器给出地址逐个尝试，总预算 timeout。
 /// 失败时返回对应失败种类（超时 / 其它）。
-fn open_stream(u: &Url, timeout: Duration) -> Result<TcpStream, ConnRes> {
+/// 成功时返回 (流, TCP 连接建立耗时)——耗时只计 connect 阶段（≈1 RTT，与 ping 同口径），不含 DNS 解析。
+fn open_stream(u: &Url, timeout: Duration) -> Result<(TcpStream, Duration), ConnRes> {
     let start = Instant::now();
     let addrs = match (u.host.as_str(), u.port).to_socket_addrs() {
         Ok(it) => it.collect::<Vec<_>>(),
@@ -89,12 +90,14 @@ fn open_stream(u: &Url, timeout: Duration) -> Result<TcpStream, ConnRes> {
         if remain.is_zero() {
             return Err(ConnRes::Timeout);
         }
+        let ct = Instant::now();
         match TcpStream::connect_timeout(&addr, remain) {
             Ok(s) => {
+                let conn = ct.elapsed();
                 let _ = s.set_nodelay(true);
                 // 读超时 = 连接时剩余预算；TLS 读穿透到内层流
                 let _ = s.set_read_timeout(Some(remain));
-                return Ok(s);
+                return Ok((s, conn));
             }
             Err(e) if e.kind() == ErrorKind::TimedOut => return Err(ConnRes::Timeout),
             Err(_) => continue,
@@ -255,21 +258,34 @@ fn do_request<R: Read + Write>(io: &mut R, url: &Url, timeout: Duration, start: 
 }
 
 /// 单个地址、单个连接的一次探测（不碰 DNS：族由端点记录与系统栈决定）。
-fn probe_one(url: &Url, timeout: Duration) -> ConnRes {
+/// 返回 (结果, 延迟)——延迟口径见 probe_conn；连接未建立成功时为 ZERO。
+fn probe_one(url: &Url, timeout: Duration) -> (ConnRes, Duration) {
     let start = Instant::now();
-    let stream = match open_stream(url, timeout) {
-        Ok(s) => s,
-        Err(c) => return c,
+    probe_conn(url, timeout, start)
+}
+
+fn probe_conn(url: &Url, timeout: Duration, start: Instant) -> (ConnRes, Duration) {
+    let (stream, conn) = match open_stream(url, timeout) {
+        Ok(sc) => sc,
+        Err(c) => return (c, Duration::ZERO),
     };
     if url.tls {
+        let tls_t0 = Instant::now();
         let mut tls = match tls_connect(&url.host, stream) {
             Some(t) => t,
-            None => return ConnRes::Failed,
+            None => return (ConnRes::Failed, conn),
         };
-        do_request(&mut tls, url, timeout, start)
+        let tls_elapsed = tls_t0.elapsed();
+        // 延迟口径：直连时 TCP 建立耗时 ≈ 1 个 RTT，与 ping 同口径；
+        // 经代理 TUN/fake-ip 的连接由本地协议栈代答握手（实测 www.lvhai.org
+        // 解析为 198.18.0.12，连接耗时 <1ms），不反映真实路径——此时改用
+        // TLS 握手耗时：TLS 端到端穿透代理，≈真实路径 1~2 个 RTT。
+        // 判据：连接耗时 < 10ms 视为本地代答（直连探测端点实测 ≥40ms）。
+        let latency = if conn.as_millis() < 10 { tls_elapsed } else { conn };
+        (do_request(&mut tls, url, timeout, start), latency)
     } else {
         let mut s = stream;
-        do_request(&mut s, url, timeout, start)
+        (do_request(&mut s, url, timeout, start), conn)
     }
 }
 
@@ -277,31 +293,37 @@ fn probe_one(url: &Url, timeout: Duration) -> ConnRes {
 /// 两个连接都超时 = 该组整体不通（v4/v6 均 Down）；
 /// 否则看各连接返回的 JSON：version=IPV4 → v4 通，version=IPV6 → v6 通；
 /// 非 JSON 响应（错误页等）不计入任何一族。
-fn probe_group(urls: &[String], timeout: Duration) -> (Outcome, Outcome, Option<Echo>, Option<Echo>) {
+/// 返回末位附带组延迟：v6 优先——本组 v6 连通时取 v6 族内最快成功连接的耗时，
+/// v6 不通时才取 v4 的（毫秒；直连=TCP 建立 ≈1 RTT 与 ping 同口径，经代理代答=TLS
+/// 握手 ≈真实路径 1~2 个 RTT）；两族均无成功连接时 None。
+fn probe_group(urls: &[String], timeout: Duration) -> (Outcome, Outcome, Option<Echo>, Option<Echo>, Option<u32>) {
     let parsed: Vec<Url> = urls.iter().filter_map(|u| parse_url(u)).collect();
     if parsed.is_empty() {
-        return (Outcome::Down, Outcome::Down, None, None);
+        return (Outcome::Down, Outcome::Down, None, None, None);
     }
     let mut handles = Vec::new();
     for url in parsed.iter().cloned() {
         handles.push(std::thread::spawn(move || probe_one(&url, timeout)));
     }
-    let mut res: Vec<ConnRes> = Vec::new();
+    let mut res: Vec<(ConnRes, Duration)> = Vec::new();
     for h in handles {
         match h.join() {
             Ok(r) => res.push(r),
-            Err(_) => res.push(ConnRes::Failed),
+            Err(_) => res.push((ConnRes::Failed, Duration::ZERO)),
         }
     }
-    if res.iter().all(|r| matches!(r, ConnRes::Timeout)) {
-        return (Outcome::Down, Outcome::Down, None, None);
+    if res.iter().all(|(r, _)| matches!(r, ConnRes::Timeout)) {
+        return (Outcome::Down, Outcome::Down, None, None, None);
     }
     let mut v4 = Outcome::Down;
     let mut v6 = Outcome::Down;
     let mut e4: Option<Echo> = None;
     let mut e6: Option<Echo> = None;
-    for r in &res {
+    let mut v4_ms: Option<u32> = None;
+    let mut v6_ms: Option<u32> = None;
+    for (r, d) in &res {
         if let ConnRes::Json { version, echo } = r {
+            let ms = d.as_millis().min(u32::MAX as u128) as u32;
             match version.as_str() {
                 "IPV4" => {
                     if v4 != Outcome::Up {
@@ -309,6 +331,9 @@ fn probe_group(urls: &[String], timeout: Duration) -> (Outcome, Outcome, Option<
                         if e4.is_none() {
                             e4 = echo.clone();
                         }
+                    }
+                    if v4_ms.map(|m| ms < m).unwrap_or(true) {
+                        v4_ms = Some(ms);
                     }
                 }
                 "IPV6" => {
@@ -318,12 +343,17 @@ fn probe_group(urls: &[String], timeout: Duration) -> (Outcome, Outcome, Option<
                             e6 = echo.clone();
                         }
                     }
+                    if v6_ms.map(|m| ms < m).unwrap_or(true) {
+                        v6_ms = Some(ms);
+                    }
                 }
                 _ => {}
             }
         }
     }
-    (v4, v6, e4, e6)
+    // 组延迟取值：v6 优先——本组 v6 连通时显示 v6 的延迟，v6 不通时才显示 v4 的。
+    let best_ms = if v6_ms.is_some() { v6_ms } else { v4_ms };
+    (v4, v6, e4, e6, best_ms)
 }
 
 /// 一组检测地址的判定结果（IPv4 / IPv6 各一）及其回显。
@@ -333,6 +363,10 @@ pub struct GroupResult {
     pub v6: Outcome,
     pub echo4: Option<Echo>,
     pub echo6: Option<Echo>,
+    /// 最近一次探测的组延迟（毫秒）：v6 优先——本组 v6 连通时取 v6 族内最快成功连接的
+    /// 耗时，v6 不通时才取 v4 的（直连=TCP 建立 ≈1 RTT；经代理代答握手=TLS 握手
+    /// ≈真实路径 1~2 个 RTT）；两族均不通时 None。
+    pub ms: Option<u32>,
 }
 
 /// 一轮完整探测的结果：本地 / 港澳台海外 / Google 等特殊网络 三组。
@@ -355,14 +389,14 @@ pub fn run_round(
         let gj = s.spawn(|| probe_group(gangao, timeout));
         let kj = s.spawn(|| probe_group(google, timeout));
         let (a, b, c) = (
-            lj.join().unwrap_or((Outcome::Down, Outcome::Down, None, None)),
-            gj.join().unwrap_or((Outcome::Down, Outcome::Down, None, None)),
-            kj.join().unwrap_or((Outcome::Down, Outcome::Down, None, None)),
+            lj.join().unwrap_or((Outcome::Down, Outcome::Down, None, None, None)),
+            gj.join().unwrap_or((Outcome::Down, Outcome::Down, None, None, None)),
+            kj.join().unwrap_or((Outcome::Down, Outcome::Down, None, None, None)),
         );
         Round {
-            local: GroupResult { v4: a.0, v6: a.1, echo4: a.2, echo6: a.3 },
-            gangao: GroupResult { v4: b.0, v6: b.1, echo4: b.2, echo6: b.3 },
-            google: GroupResult { v4: c.0, v6: c.1, echo4: c.2, echo6: c.3 },
+            local: GroupResult { v4: a.0, v6: a.1, echo4: a.2, echo6: a.3, ms: a.4 },
+            gangao: GroupResult { v4: b.0, v6: b.1, echo4: b.2, echo6: b.3, ms: b.4 },
+            google: GroupResult { v4: c.0, v6: c.1, echo4: c.2, echo6: c.3, ms: c.4 },
         }
     })
 }
@@ -371,7 +405,7 @@ pub fn run_round(
 pub fn fetch_text(url: &str, timeout: Duration) -> Option<String> {
     let u = parse_url(url)?;
     let start = Instant::now();
-    let stream = open_stream(&u, timeout).ok()?;
+    let (stream, _conn) = open_stream(&u, timeout).ok()?;
     let req = request_line(&u.host, &u.path, "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
     if u.tls {
         let mut tls = tls_connect(&u.host, stream)?;
