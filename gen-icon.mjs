@@ -1,6 +1,7 @@
 // 生成 exe 图标 icon.ico（多尺寸，与托盘图标 icon.rs 相同几何结构，固定三色）
 // 同时输出 icon-preview.png（256px 预览，最小 PNG 编码器，零依赖）
-// 几何：左半=绿，中间透明缝（32px 时列 15/16，其余尺寸按比例），右半上=黄、下=红
+// 几何：左半=绿，中间透明竖缝（32px 时列 15/16，其余尺寸按比例），右半上=黄、下=红；
+// 右半上下之间再加透明横缝（仅右半，与竖缝同宽同起点），与托盘图标 icon.rs 一致
 import fs from "node:fs";
 import zlib from "node:zlib";
 
@@ -20,6 +21,11 @@ function draw(s) {
     for (let x = 0; x < s; x++) {
       const i = (y * s + x) * 4;
       if (x >= gapStart && x < gapStart + gapW) {
+        transparent[y * s + x] = 1;
+        continue;
+      }
+      // 水平透明缝：仅右半（x >= gapStart+gapW），分隔右半上下两半，与竖缝同宽同起点
+      if (y >= gapStart && y < gapStart + gapW && x >= gapStart + gapW) {
         transparent[y * s + x] = 1;
         continue;
       }

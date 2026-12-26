@@ -24,6 +24,8 @@ struct Globals {
     last: Mutex<Round>,
     probing: Mutex<bool>,
     ready: Mutex<bool>,
+    /// 探测圆点允许消失的时刻：now 早于此值即显示圆点（保证每轮圆点至少显示 1 秒）
+    dot_until: Mutex<Instant>,
     old_icon: Mutex<HICON>,
     notice: Mutex<String>,
 }
@@ -420,7 +422,10 @@ unsafe fn update_tray(add: bool) {
             color_of(round.google.v4, round.google.v6),
         )
     };
-    let hicon = icon::make_icon(left, gangao_c, google_c);
+    // 探测圆点：本轮探测进行中（probing）或仍在「至少 1 秒」窗口内（now < dot_until）即显示。
+    // 不叠加 !ready——否则首轮出结果后 ready 恒真，圆点再也不出现，用户根本看不到。
+    let dot_show = probing || Instant::now() < *g.dot_until.lock().unwrap();
+    let hicon = icon::make_icon(left, gangao_c, google_c, dot_show);
     if hicon == 0 {
         diag_log("make_icon: CreateIcon returned NULL");
     }
@@ -719,6 +724,9 @@ fn worker_loop() {
         {
             let mut probing = g.probing.lock().unwrap();
             *probing = true;
+            // 圆点每轮至少显示 1 秒：即便本轮很快结束，也要等到 dot_until 才消失。
+            let mut dot_until = g.dot_until.lock().unwrap();
+            *dot_until = Instant::now() + Duration::from_secs(1);
         }
         unsafe { PostMessageW(g.hwnd, WM_UPDATE, 0, 0) };
 
@@ -751,6 +759,16 @@ fn worker_loop() {
             *ready = true;
             let mut probing = g.probing.lock().unwrap();
             *probing = false;
+        }
+        // 圆点不足 1 秒就结束本轮时，排定到期再刷一次让它消失（否则会滞留到下一轮）。
+        let dot_until = *g.dot_until.lock().unwrap();
+        let now = Instant::now();
+        if dot_until > now {
+            let hwnd = g.hwnd;
+            std::thread::spawn(move || {
+                std::thread::sleep(dot_until - now);
+                unsafe { PostMessageW(hwnd, WM_UPDATE, 0, 0) };
+            });
         }
         unsafe { PostMessageW(g.hwnd, WM_UPDATE, 0, 0) };
 
@@ -824,6 +842,7 @@ fn gui_main() -> i32 {
             }),
             probing: Mutex::new(true),
             ready: Mutex::new(false),
+            dot_until: Mutex::new(Instant::now()),
             old_icon: Mutex::new(0),
             notice: Mutex::new(String::new()),
         })
@@ -959,6 +978,24 @@ fn main() {
         if fw.is_ok() {
             let _ = std::fs::remove_file(&test_file);
         }
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--dump-icon") {
+        // 调试：把托盘图标（含探测圆点）渲染成 BMP 文件，核对圆点像素与位置。
+        let out = args
+            .get(pos + 1)
+            .cloned()
+            .unwrap_or_else(|| {
+                std::env::temp_dir()
+                    .join("net-tray-icon.bmp")
+                    .to_string_lossy()
+                    .to_string()
+            });
+        let (xor, and) = icon::icon_buffers(icon::GREEN, icon::YELLOW, icon::RED, true);
+        let bmp = icon::bmp_bytes(&xor, &and);
+        let _ = std::fs::write(&out, &bmp);
+        eprintln!("图标已写入 {}", out);
         return;
     }
 
