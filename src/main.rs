@@ -529,16 +529,25 @@ unsafe fn update_tray(add: bool) {
     set_tip(&mut nid, &tip);
 
     let msg = if add { NIM_ADD } else { NIM_MODIFY };
-    let ret = Shell_NotifyIconW(msg, &nid);
+    let mut ret = Shell_NotifyIconW(msg, &nid);
+    // 自愈：explorer 重启后 shell 丢掉本图标，NIM_MODIFY 会持续以 0x80004005（E_FAIL）
+    // 失败且图标永不回来；失败时立即改用 NIM_ADD 重新注册（2026-12-27 真实事故：
+    // explorer 21:01 重启、本进程 14:59 启动，此后每轮 NIM_MODIFY 均 E_FAIL）。
+    let mut readded = false;
+    if ret == 0 && !add {
+        ret = Shell_NotifyIconW(NIM_ADD, &nid);
+        readded = ret != 0;
+    }
     if ret == 0 {
         let err = unsafe { GetLastError() };
         diag_log(&format!(
             "Shell_NotifyIconW msg={} FAILED err={} cbSize={} hIcon={} hWnd={}",
             msg, err, nid.cbSize, nid.hIcon, nid.hWnd
         ));
-    } else if add {
+    } else if add || readded {
         diag_log(&format!(
-            "Shell_NotifyIconW NIM_ADD OK cbSize={} hIcon={} hWnd={}",
+            "Shell_NotifyIconW NIM_ADD {} cbSize={} hIcon={} hWnd={}",
+            if readded && !add { "re-register OK (icon was lost)" } else { "OK" },
             nid.cbSize, nid.hIcon, nid.hWnd
         ));
     }
