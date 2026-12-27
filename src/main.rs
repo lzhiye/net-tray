@@ -2,8 +2,8 @@
 //! 左半图标=本地网络，右半上半=港澳台海外、右半下半=Google 等特殊网络（需翻墙）；绿=双通，黄=仅v4通，红=均不通。
 //! 灰色仅用于「首次检测结果出来前」的初始化态；之后每轮检测过程中保持上一轮
 //! 结果的颜色不变，只在检测结果真正更新时才变色，避免每轮检测都闪灰造成频繁闪烁。
-//! 悬停提示只显示信息（块标题/位置/IP），IPv6 超长时按节压缩；左键点击不触发刷新。
-//! 右键菜单按与提示相同的顺序列出完整未压缩信息，点击任一信息行即把该行复制到剪贴板。
+//! 悬停提示只显示信息（块标题/位置/IP），IPv6 超长时按节压缩；左键点击触发立即刷新（与菜单项同逻辑）。
+//! 右键菜单按与提示相同的顺序列出完整未压缩信息，点击任一信息行即把该行复制到剪贴板；各组信息底部挂「探测历史」子菜单（最近 10 次+平均延迟）。
 
 mod config;
 mod icon;
@@ -19,6 +19,17 @@ use std::time::{Duration, Instant};
 use probe::{Echo, GroupResult, Outcome, Round};
 use win32::*;
 
+/// 单组一次探测的历史记录（右键菜单「XX 探测历史」子菜单用，三组通用）。
+struct ProbeHist {
+    /// 北京时间 HH:MM:SS
+    hms: String,
+    v4: Outcome,
+    v6: Outcome,
+    /// 该族连通时的最快成功连接耗时（毫秒）；不通时 None。
+    v4_ms: Option<u32>,
+    v6_ms: Option<u32>,
+}
+
 struct Globals {
     hwnd: HWND,
     last: Mutex<Round>,
@@ -28,6 +39,12 @@ struct Globals {
     dot_until: Mutex<Instant>,
     old_icon: Mutex<HICON>,
     notice: Mutex<String>,
+    /// 本地组探测历史环形缓冲（最近 10 次，最新在尾部）
+    local_hist: Mutex<std::collections::VecDeque<ProbeHist>>,
+    /// 港澳台组探测历史环形缓冲（最近 10 次，最新在尾部）
+    gangao_hist: Mutex<std::collections::VecDeque<ProbeHist>>,
+    /// Google 组探测历史环形缓冲（最近 10 次，最新在尾部）
+    google_hist: Mutex<std::collections::VecDeque<ProbeHist>>,
 }
 
 static G: OnceLock<Globals> = OnceLock::new();
@@ -64,6 +81,69 @@ fn color_of(a: Outcome, b: Outcome) -> icon::Rgb {
          _ => icon::RED,
      }
  }
+
+/// 历史记录单行文本（无括号，靠分列对齐制造分隔感）：「HH:MM:SS  IPv4 440ms  IPv6 ×」
+/// ——时间定宽 8 字符、IPv4/IPv6 标签定宽、数值左对齐填充到 6 字符宽，使三段各自成列、
+/// 段边界上下行一致（替代被否决的方括号方案）；连通显示该族延迟（延迟本身即表达「通」，
+/// 不另加对勾），不通/无记录显示 ×（左对齐紧跟标签、不悬空）。
+/// 注意：菜单用系统字体，列对齐以字符数填充近似；若需像素级对齐或数字右对齐比较，需改自绘+等宽字体。
+fn hist_line(hms: &str, v4: Outcome, v4_ms: Option<u32>, v6: Outcome, v6_ms: Option<u32>) -> String {
+    let s4 = if v4 == Outcome::Up {
+        v4_ms.map(|m| format!("{}ms", m)).unwrap_or_else(|| "通".to_string())
+    } else {
+        "×".to_string()
+    };
+    let s6 = if v6 == Outcome::Up {
+        v6_ms.map(|m| format!("{}ms", m)).unwrap_or_else(|| "通".to_string())
+    } else {
+        "×".to_string()
+    };
+    format!("{:<8}  IPv4 {:<6}  IPv6 {:<6}", hms, s4, s6)
+}
+
+/// 平均延迟文本：对连通样本取算术均值并四舍五入到整毫秒；无样本返回 ×。
+fn avg_ms(iter: impl Iterator<Item = u32>) -> String {
+    let vals: Vec<u32> = iter.collect();
+    if vals.is_empty() {
+        return "×".to_string();
+    }
+    let sum: u64 = vals.iter().map(|&v| v as u64).sum();
+    let avg = (sum as f64 / vals.len() as f64).round() as u32;
+    format!("{}ms", avg)
+}
+
+/// 构建一组的「探测历史」子菜单并挂到父菜单（入口尾部附 v4/v6 平均延迟）。
+/// base_id：历史行起始 ID（三组各占一段防冲突，点击复制复用 >=100 通道）。
+/// 返回子菜单句柄，调用方在 TrackPopupMenu 后统一 DestroyMenu。
+unsafe fn add_hist_submenu(
+    parent: HMENU,
+    hist: &Mutex<std::collections::VecDeque<ProbeHist>>,
+    base_id: usize,
+    copy_items: &mut Vec<(usize, String)>,
+) -> HMENU {
+    let hist_menu = CreatePopupMenu();
+    let hist = hist.lock().unwrap();
+    if hist.is_empty() {
+        let w = wide("暂无记录");
+        AppendMenuW(hist_menu, MF_STRING | MF_GRAYED, 0, w.as_ptr());
+    } else {
+        for (i, h) in hist.iter().rev().enumerate() {
+            let text = hist_line(&h.hms, h.v4, h.v4_ms, h.v6, h.v6_ms);
+            let w = wide(&text);
+            let id = base_id + i;
+            AppendMenuW(hist_menu, MF_STRING, id, w.as_ptr());
+            copy_items.push((id, text));
+        }
+    }
+    // 入口尾部附平均延迟：分别取 v4/v6 连通样本均值（无样本显 ×），v4 填充制造分隔。
+    let v4_avg = avg_ms(hist.iter().filter(|h| h.v4 == Outcome::Up).filter_map(|h| h.v4_ms));
+    let v6_avg = avg_ms(hist.iter().filter(|h| h.v6 == Outcome::Up).filter_map(|h| h.v6_ms));
+    drop(hist);
+    let label = format!("探测历史 平均：IPv4 {:<6}  IPv6 {}", v4_avg, v6_avg);
+    let w = wide(&label);
+    AppendMenuW(parent, MF_POPUP, hist_menu as usize, w.as_ptr());
+    hist_menu
+}
 
 fn outcome_text(o: Outcome) -> &'static str {
     match o {
@@ -469,6 +549,16 @@ unsafe fn update_tray(add: bool) {
     }
 }
 
+/// 「立即刷新」触发逻辑（右键菜单 id=1 与托盘左键共用）：探测进行中点击
+/// 不予反应（不置标志），本轮照常跑完、之后按正常间隔走下一轮；仅在两轮
+/// 间的休眠期点击才提前叫醒、立即开始下一轮。
+fn trigger_refresh_now() {
+    let probing = *G.get().unwrap().probing.lock().unwrap();
+    if !probing {
+        REFRESH.store(true, Ordering::Relaxed);
+    }
+}
+
 extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         // 托盘图标回调（uCallbackMessage == WM_APP+1 == WM_UPDATE）把鼠标事件放在
@@ -479,27 +569,33 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             update_tray(false);
             0
         }
-        // 左键不再触发立即刷新（已按要求移除）；手动刷新走右键菜单「立即刷新」。
+        // 托盘左键：与菜单「立即刷新」同一触发逻辑（见 trigger_refresh_now）。
+        WM_LBUTTONUP => {
+            trigger_refresh_now();
+            0
+        }
         WM_RBUTTONUP => {
             let g = G.get().unwrap();
             let ready = *g.ready.lock().unwrap();
             let round = g.last.lock().unwrap().clone();
             let menu = CreatePopupMenu();
             // 信息区：本地 / 港澳台 / Google 等特殊网络 三块；IPv6 完整不压缩；每行可点击复制到剪贴板。
+            // 每组信息行底部挂该组「探测历史」子菜单（最近 10 次+平均延迟）。
             let mut copy_items: Vec<(usize, String)> = Vec::new();
+            let mut hist_menus: Vec<HMENU> = Vec::new();
             let mut next_id = 100usize;
             if ready {
                 let mut first = true;
-                for (name, g) in [
-                    ("本地", &round.local),
-                    ("港澳台", &round.gangao),
-                    ("Google等特殊网络", &round.google),
+                for (name, grp, hist_ref, base_id) in [
+                    ("本地", &round.local, &g.local_hist, 300usize),
+                    ("港澳台", &round.gangao, &g.gangao_hist, 400),
+                    ("Google等特殊网络", &round.google, &g.google_hist, 200),
                 ] {
                     if !first {
                         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
                     }
                     first = false;
-                    let lines = match block_lines(name, g.v4, g.v6, &g.echo4, &g.echo6, g.ms, 0, usize::MAX) {
+                    let lines = match block_lines(name, grp.v4, grp.v6, &grp.echo4, &grp.echo6, grp.ms, 0, usize::MAX) {
                         Some(lines) => lines,
                         None => vec![format!("{}网络不通", name)],
                     };
@@ -509,13 +605,15 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         copy_items.push((next_id, text));
                         next_id += 1;
                     }
+                    // 探测历史子菜单：挂在本组信息行底部；行 ID 各占一段复用点击复制机制。
+                    hist_menus.push(add_hist_submenu(menu, hist_ref, base_id, &mut copy_items));
                 }
             } else {
                 let w = wide("检测中…");
                 AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w.as_ptr());
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            let w = wide("立即刷新");
+            let w = wide("立即刷新（左键点图标可立即刷新）");
             AppendMenuW(menu, MF_STRING, 1, w.as_ptr());
             let w = wide("立刻从 itdog 更新检测地址");
             AppendMenuW(menu, MF_STRING, 2, w.as_ptr());
@@ -568,6 +666,9 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 hwnd,
                 std::ptr::null_mut(),
             );
+            for hm in hist_menus {
+                DestroyMenu(hm);
+            }
             DestroyMenu(menu);
 
             if cmd >= 100 {
@@ -578,13 +679,8 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             } else {
                 match cmd {
                     1 => {
-                        // 「立即刷新」：探测进行中点击不予反应（不置标志），本轮照常
-                        // 跑完、之后按正常间隔走下一轮；仅在两轮间的休眠期点击才
-                        // 提前叫醒、立即开始下一轮。
-                        let probing = *G.get().unwrap().probing.lock().unwrap();
-                        if !probing {
-                            REFRESH.store(true, Ordering::Relaxed);
-                        }
+                        // 「立即刷新」：与托盘左键共用触发逻辑。
+                        trigger_refresh_now();
                     }
                     2 => {
                         std::thread::spawn(|| {
@@ -752,6 +848,33 @@ fn worker_loop() {
             }
         }
 
+        // 三组探测历史：各环形缓冲保留最近 10 次（最新在尾部）。
+        {
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let full = beijing_time(t);
+            let hms = full[11..].to_string(); // "YYYY-MM-DD " 占 11 字符，取 HH:MM:SS
+            for (hist, grp) in [
+                (&g.local_hist, &round.local),
+                (&g.gangao_hist, &round.gangao),
+                (&g.google_hist, &round.google),
+            ] {
+                let mut hist = hist.lock().unwrap();
+                hist.push_back(ProbeHist {
+                    hms: hms.clone(),
+                    v4: grp.v4,
+                    v6: grp.v6,
+                    v4_ms: grp.v4_ms,
+                    v6_ms: grp.v6_ms,
+                });
+                while hist.len() > 10 {
+                    hist.pop_front();
+                }
+            }
+        }
+
         {
             let mut last = g.last.lock().unwrap();
             *last = round;
@@ -836,15 +959,18 @@ fn gui_main() -> i32 {
         G.set(Globals {
             hwnd,
             last: Mutex::new(Round {
-                local: GroupResult { v4: Outcome::NoFamily, v6: Outcome::NoFamily, echo4: None, echo6: None, ms: None },
-                gangao: GroupResult { v4: Outcome::NoFamily, v6: Outcome::NoFamily, echo4: None, echo6: None, ms: None },
-                google: GroupResult { v4: Outcome::NoFamily, v6: Outcome::NoFamily, echo4: None, echo6: None, ms: None },
+                local: GroupResult { v4: Outcome::NoFamily, v6: Outcome::NoFamily, echo4: None, echo6: None, ms: None, v4_ms: None, v6_ms: None },
+                gangao: GroupResult { v4: Outcome::NoFamily, v6: Outcome::NoFamily, echo4: None, echo6: None, ms: None, v4_ms: None, v6_ms: None },
+                google: GroupResult { v4: Outcome::NoFamily, v6: Outcome::NoFamily, echo4: None, echo6: None, ms: None, v4_ms: None, v6_ms: None },
             }),
             probing: Mutex::new(true),
             ready: Mutex::new(false),
             dot_until: Mutex::new(Instant::now()),
             old_icon: Mutex::new(0),
             notice: Mutex::new(String::new()),
+            local_hist: Mutex::new(std::collections::VecDeque::new()),
+            gangao_hist: Mutex::new(std::collections::VecDeque::new()),
+            google_hist: Mutex::new(std::collections::VecDeque::new()),
         })
         .ok();
         update_tray(true);

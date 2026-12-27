@@ -30,6 +30,7 @@ pub const NIF_TIP: u32 = 0x04;
 
 pub const MF_STRING: u32 = 0x0000;
 pub const MF_GRAYED: u32 = 0x0001;
+pub const MF_POPUP: u32 = 0x0010;
 pub const MF_SEPARATOR: u32 = 0x0800;
 
 pub const TPM_LEFTALIGN: u32 = 0x0000;

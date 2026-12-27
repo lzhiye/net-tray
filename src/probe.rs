@@ -296,10 +296,10 @@ fn probe_conn(url: &Url, timeout: Duration, start: Instant) -> (ConnRes, Duratio
 /// 返回末位附带组延迟：v6 优先——本组 v6 连通时取 v6 族内最快成功连接的耗时，
 /// v6 不通时才取 v4 的（毫秒；直连=TCP 建立 ≈1 RTT 与 ping 同口径，经代理代答=TLS
 /// 握手 ≈真实路径 1~2 个 RTT）；两族均无成功连接时 None。
-fn probe_group(urls: &[String], timeout: Duration) -> (Outcome, Outcome, Option<Echo>, Option<Echo>, Option<u32>) {
+fn probe_group(urls: &[String], timeout: Duration) -> (Outcome, Outcome, Option<Echo>, Option<Echo>, Option<u32>, Option<u32>, Option<u32>) {
     let parsed: Vec<Url> = urls.iter().filter_map(|u| parse_url(u)).collect();
     if parsed.is_empty() {
-        return (Outcome::Down, Outcome::Down, None, None, None);
+        return (Outcome::Down, Outcome::Down, None, None, None, None, None);
     }
     let mut handles = Vec::new();
     for url in parsed.iter().cloned() {
@@ -313,7 +313,7 @@ fn probe_group(urls: &[String], timeout: Duration) -> (Outcome, Outcome, Option<
         }
     }
     if res.iter().all(|(r, _)| matches!(r, ConnRes::Timeout)) {
-        return (Outcome::Down, Outcome::Down, None, None, None);
+        return (Outcome::Down, Outcome::Down, None, None, None, None, None);
     }
     let mut v4 = Outcome::Down;
     let mut v6 = Outcome::Down;
@@ -353,7 +353,7 @@ fn probe_group(urls: &[String], timeout: Duration) -> (Outcome, Outcome, Option<
     }
     // 组延迟取值：v6 优先——本组 v6 连通时显示 v6 的延迟，v6 不通时才显示 v4 的。
     let best_ms = if v6_ms.is_some() { v6_ms } else { v4_ms };
-    (v4, v6, e4, e6, best_ms)
+    (v4, v6, e4, e6, best_ms, v4_ms, v6_ms)
 }
 
 /// 一组检测地址的判定结果（IPv4 / IPv6 各一）及其回显。
@@ -367,6 +367,10 @@ pub struct GroupResult {
     /// 耗时，v6 不通时才取 v4 的（直连=TCP 建立 ≈1 RTT；经代理代答握手=TLS 握手
     /// ≈真实路径 1~2 个 RTT）；两族均不通时 None。
     pub ms: Option<u32>,
+    /// IPv4 族内最快成功连接耗时（毫秒）；该族不通时 None。供探测记录子菜单分族显示。
+    pub v4_ms: Option<u32>,
+    /// IPv6 族内最快成功连接耗时（毫秒）；该族不通时 None。供探测记录子菜单分族显示。
+    pub v6_ms: Option<u32>,
 }
 
 /// 一轮完整探测的结果：本地 / 港澳台海外 / Google 等特殊网络 三组。
@@ -389,14 +393,14 @@ pub fn run_round(
         let gj = s.spawn(|| probe_group(gangao, timeout));
         let kj = s.spawn(|| probe_group(google, timeout));
         let (a, b, c) = (
-            lj.join().unwrap_or((Outcome::Down, Outcome::Down, None, None, None)),
-            gj.join().unwrap_or((Outcome::Down, Outcome::Down, None, None, None)),
-            kj.join().unwrap_or((Outcome::Down, Outcome::Down, None, None, None)),
+            lj.join().unwrap_or((Outcome::Down, Outcome::Down, None, None, None, None, None)),
+            gj.join().unwrap_or((Outcome::Down, Outcome::Down, None, None, None, None, None)),
+            kj.join().unwrap_or((Outcome::Down, Outcome::Down, None, None, None, None, None)),
         );
         Round {
-            local: GroupResult { v4: a.0, v6: a.1, echo4: a.2, echo6: a.3, ms: a.4 },
-            gangao: GroupResult { v4: b.0, v6: b.1, echo4: b.2, echo6: b.3, ms: b.4 },
-            google: GroupResult { v4: c.0, v6: c.1, echo4: c.2, echo6: c.3, ms: c.4 },
+            local: GroupResult { v4: a.0, v6: a.1, echo4: a.2, echo6: a.3, ms: a.4, v4_ms: a.5, v6_ms: a.6 },
+            gangao: GroupResult { v4: b.0, v6: b.1, echo4: b.2, echo6: b.3, ms: b.4, v4_ms: b.5, v6_ms: b.6 },
+            google: GroupResult { v4: c.0, v6: c.1, echo4: c.2, echo6: c.3, ms: c.4, v4_ms: c.5, v6_ms: c.6 },
         }
     })
 }
